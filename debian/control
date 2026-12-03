@@ -1,0 +1,26 @@
+Source: vectro
+Section: utils
+Priority: optional
+Maintainer: Nightworker<karnap.07@freenet.de>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+
+Package: vectro
+Architecture: all
+Depends: ${misc:Depends},
+         python3,
+         python3-pyqt6,
+         python3-sane,
+         python3-numpy,
+         python3-opencv,
+         python3-pil,
+         python3-pypdf,
+         libsane1,
+         sane-utils,
+         sane-airscan,
+         avahi-daemon,
+         libnss-mdns,
+         tesseract-ocr,
+         tesseract-ocr-deu,
+         tesseract-ocr-eng
+Description: Scanner App für Linux

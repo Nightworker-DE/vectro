@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=vectro
+Name[de]=Vectro Scan
+Comment=Scanner App für Linux
+Exec=vectro
+Icon=vectro
+Terminal=false
+StartupNotify=true
+Categories=Graphics;
+StartupWMClass=vectro
+

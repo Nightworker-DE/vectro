@@ -1,0 +1,4 @@
+vectro	                                    usr/bin/
+icons/vectro.svg	                        usr/share/icons/hicolor/scalable/apps
+vectro.desktop      	                    usr/share/applications/
+icons/*.png                                 usr/share/pixmaps/

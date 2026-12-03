@@ -1,0 +1,1736 @@
+#!/usr/bin/env python3
+# =======================================================================
+# Titel:     Vectro - Scan
+# Version:   1.0.6 (Duplex ADF Support: Hardware DADF & Manual Duplex Wizard)
+# Autor:     Nightworker / Gemini
+# =======================================================================
+import sys
+import json
+import os
+import tempfile
+import subprocess
+import io
+import time
+from pathlib import Path
+import sane
+import numpy as np
+import cv2
+from PIL import Image, ImageEnhance, ImageOps
+
+try:
+    from pypdf import PdfWriter, PdfReader
+    HAS_PYPDF = True
+except ImportError:
+    HAS_PYPDF = False
+
+from PyQt6.QtCore import Qt, QRectF, QThread, pyqtSignal, QSize
+from PyQt6.QtGui import QPixmap, QImage, QPen, QBrush, QColor, QCursor, QFont, QIcon, QAction
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
+    QGroupBox, QFormLayout, QComboBox, QSpinBox, QPushButton,
+    QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsPixmapItem,
+    QMessageBox, QFileDialog, QCheckBox, QDoubleSpinBox, QInputDialog, QLabel,
+    QProgressBar, QListWidget, QListWidgetItem, QSplitter, QMenu, QProgressDialog
+)
+
+DEFAULT_PROFILES = {
+    "Dokument (PDF + OCR)": {
+        "dpi": 300,
+        "mode": "color",
+        "format": "PDF",
+        "source": "Flatbed",
+        "duplex": False,
+        "invert_negative": False,
+        "ocr": True,
+        "deskew": True,
+        "autocrop": False,
+        "brightness": 1.0,
+        "contrast": 1.1,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Dokument (ADF / Stapel)": {
+        "dpi": 300,
+        "mode": "color",
+        "format": "PDF",
+        "source": "ADF",
+        "duplex": False,
+        "invert_negative": False,
+        "ocr": True,
+        "deskew": True,
+        "autocrop": False,
+        "brightness": 1.0,
+        "contrast": 1.1,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Dokument (ADF Doppelseitig / Duplex)": {
+        "dpi": 300,
+        "mode": "color",
+        "format": "PDF",
+        "source": "ADF",
+        "duplex": True,
+        "invert_negative": False,
+        "ocr": True,
+        "deskew": True,
+        "autocrop": False,
+        "brightness": 1.0,
+        "contrast": 1.1,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Einzelnes Foto (Autozuschnitt)": {
+        "dpi": 600,
+        "mode": "color",
+        "format": "JPG",
+        "source": "Flatbed",
+        "duplex": False,
+        "invert_negative": False,
+        "ocr": False,
+        "deskew": False,
+        "autocrop": True,
+        "brightness": 1.0,
+        "contrast": 1.0,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Mehrere Fotos (300 dpi)": {
+        "dpi": 300,
+        "mode": "color",
+        "format": "JPG",
+        "source": "Flatbed",
+        "duplex": False,
+        "invert_negative": False,
+        "ocr": False,
+        "deskew": False,
+        "autocrop": True,
+        "brightness": 1.0,
+        "contrast": 1.0,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Kopie (SW / Schnell)": {
+        "dpi": 300,
+        "mode": "lineart",
+        "format": "PDF",
+        "source": "Flatbed",
+        "duplex": False,
+        "invert_negative": False,
+        "ocr": False,
+        "deskew": True,
+        "autocrop": False,
+        "brightness": 1.0,
+        "contrast": 1.2,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Negativ-Film (Durchlicht)": {
+        "dpi": 1200,
+        "mode": "color",
+        "format": "JPG",
+        "source": "Transparency",
+        "duplex": False,
+        "invert_negative": True,
+        "ocr": False,
+        "deskew": False,
+        "autocrop": True,
+        "brightness": 1.1,
+        "contrast": 1.2,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    },
+    "Dia / Positiv (Durchlicht)": {
+        "dpi": 1200,
+        "mode": "color",
+        "format": "JPG",
+        "source": "Transparency",
+        "duplex": False,
+        "invert_negative": False,
+        "ocr": False,
+        "deskew": False,
+        "autocrop": True,
+        "brightness": 1.0,
+        "contrast": 1.1,
+        "offset_x": 0.0,
+        "offset_y": 0.0
+    }
+}
+
+
+def get_pixmap_icon(icon_name):
+    """Sucht nach PNG-Icons im AppImage-Kontext, Systempfad oder lokalen Ordner."""
+    app_dir = os.environ.get("APPDIR")
+    if app_dir:
+        appimage_path = Path(app_dir) / "usr" / "share" / "pixmaps" / f"{icon_name}.png"
+        if appimage_path.exists():
+            return QIcon(str(appimage_path))
+
+    sys_path = Path("/usr/share/pixmaps") / f"{icon_name}.png"
+    local_path = Path(__file__).parent / "icons" / f"{icon_name}.png"
+
+    if sys_path.exists():
+        return QIcon(str(sys_path))
+    elif local_path.exists():
+        return QIcon(str(local_path))
+    return QIcon()
+
+
+def get_config_path():
+    config_dir = Path.home() / ".config" / "scanner_app"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    return config_dir / "profiles.json"
+
+
+def load_user_profiles():
+    path = get_config_path()
+    profiles = DEFAULT_PROFILES.copy()
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                user_profs = json.load(f)
+                profiles.update(user_profs)
+        except Exception as e:
+            print(f"Fehler beim Laden der Profile: {e}")
+    return profiles
+
+
+def save_user_profiles(profiles):
+    path = get_config_path()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(profiles, f, indent=4, ensure_ascii=False)
+    except Exception as e:
+        print(f"Fehler beim Speichern der Profile: {e}")
+
+
+class SaneInitWorker(QThread):
+    finished = pyqtSignal(list)
+
+    def run(self):
+        try:
+            sane.init()
+            devices = sane.get_devices()
+        except Exception as e:
+            print(f"SANE Fehler: {e}")
+            devices = []
+        self.finished.emit(devices)
+
+
+class ScanWorker(QThread):
+    finished = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, action_type, device_name, options, extra_params=None):
+        super().__init__()
+        self.action_type = action_type
+        self.device_name = device_name
+        self.options = options
+        self.extra_params = extra_params or {}
+
+    def _apply_full_adf_area(self, dev):
+        """Setzt den Scanbereich für ADF auf volle Fläche / max. DIN A4."""
+        if hasattr(dev, 'tl_x'):
+            try:
+                dev.tl_x = 0.0
+            except Exception:
+                pass
+        if hasattr(dev, 'tl_y'):
+            try:
+                dev.tl_y = 0.0
+            except Exception:
+                pass
+
+        if hasattr(dev, 'br_x'):
+            try:
+                max_x = dev.br_x_range[1] if hasattr(dev, 'br_x_range') else 210.0
+                dev.br_x = float(min(max_x, 215.9)) if max_x > 215.9 else float(max_x)
+            except Exception:
+                pass
+
+        if hasattr(dev, 'br_y'):
+            try:
+                max_y = dev.br_y_range[1] if hasattr(dev, 'br_y_range') else 297.0
+                dev.br_y = float(min(max_y, 297.0)) if max_y > 297.0 else float(max_y)
+            except Exception:
+                pass
+
+    def _configure_adf_source_and_duplex(self, dev, want_duplex):
+        """
+        Konfiguriert ADF und Duplex für verschiedene SANE-Treiber (eSCL, Ricoh, Brother, Canon, HP, Fujitsu).
+        Gibt True zurück, wenn echter Hardware-Duplex aktiviert werden konnte, sonst False.
+        """
+        hardware_duplex_enabled = False
+        available_sources = []
+
+        try:
+            if 'source' in dev.opt and hasattr(dev.opt['source'], 'constraint'):
+                if isinstance(dev.opt['source'].constraint, (list, tuple)):
+                    available_sources = list(dev.opt['source'].constraint)
+        except Exception:
+            pass
+
+        if want_duplex:
+            # 1. Prüfen, ob 'source' direkte Duplex-Einträge anbietet (z. B. "ADF Duplex", "Automatic Document Feeder(left aligned,Duplex)")
+            duplex_source_match = None
+            for src in available_sources:
+                s_low = str(src).lower()
+                if ("adf" in s_low or "feeder" in s_low or "automatic" in s_low) and "duplex" in s_low:
+                    duplex_source_match = src
+                    break
+
+            if duplex_source_match:
+                try:
+                    dev.source = duplex_source_match
+                    hardware_duplex_enabled = True
+                except Exception as e:
+                    print(f"Konnte Duplex-Source '{duplex_source_match}' nicht setzen: {e}")
+
+            # 2. Falls nicht über 'source' gewählt, Standard-ADF setzen und separate Duplex-Optionen prüfen
+            if not hardware_duplex_enabled:
+                adf_source_match = None
+                for src in available_sources:
+                    s_low = str(src).lower()
+                    if ("adf" in s_low or "feeder" in s_low) and "duplex" not in s_low:
+                        adf_source_match = src
+                        break
+                try:
+                    dev.source = adf_source_match if adf_source_match else "ADF"
+                except Exception:
+                    pass
+
+                # Bekannte SANE-Optionen für Hardware-Duplex prüfen
+                for opt_name in ('duplex', 'adf_mode', 'adf-mode', 'scan_side', 'scan-side'):
+                    if hasattr(dev, opt_name):
+                        try:
+                            opt_obj = dev.opt.get(opt_name)
+                            if opt_obj and isinstance(getattr(opt_obj, 'constraint', None), (list, tuple)):
+                                for val in opt_obj.constraint:
+                                    if "duplex" in str(val).lower() or "both" in str(val).lower():
+                                        setattr(dev, opt_name, val)
+                                        hardware_duplex_enabled = True
+                                        break
+                            else:
+                                setattr(dev, opt_name, True)
+                                hardware_duplex_enabled = True
+                        except Exception:
+                            pass
+                    if hardware_duplex_enabled:
+                        break
+        else:
+            # Simplex-ADF erzwingen
+            simplex_source_match = None
+            for src in available_sources:
+                s_low = str(src).lower()
+                if ("adf" in s_low or "feeder" in s_low) and "duplex" not in s_low:
+                    simplex_source_match = src
+                    break
+            try:
+                dev.source = simplex_source_match if simplex_source_match else "ADF"
+            except Exception:
+                pass
+
+            for opt_name in ('duplex', 'adf_mode', 'adf-mode', 'scan_side', 'scan-side'):
+                if hasattr(dev, opt_name):
+                    try:
+                        opt_obj = dev.opt.get(opt_name)
+                        if opt_obj and isinstance(getattr(opt_obj, 'constraint', None), (list, tuple)):
+                            for val in opt_obj.constraint:
+                                if "simplex" in str(val).lower() or "front" in str(val).lower():
+                                    setattr(dev, opt_name, val)
+                                    break
+                        else:
+                            setattr(dev, opt_name, False)
+                    except Exception:
+                        pass
+
+        return hardware_duplex_enabled
+
+    def run(self):
+        dev = None
+        try:
+            if self.device_name:
+                dev = sane.open(self.device_name)
+
+            if not dev:
+                self.run_demo_mode()
+                return
+
+            try:
+                dev.mode = self.options.get("mode", "color")
+            except Exception:
+                pass
+
+            selected_source = self.options.get("source", "Flatbed")
+            if self.action_type != 'adf' and hasattr(dev, 'source'):
+                try:
+                    dev.source = selected_source
+                except Exception as e:
+                    print(f"Hinweis beim Setzen der Scan-Quelle: {e}")
+
+            if self.action_type == 'preview':
+                dev.resolution = 75
+                is_escl = "escl" in self.device_name.lower()
+                if not is_escl:
+                    try:
+                        if hasattr(dev, 'tl_x_range') and hasattr(dev, 'tl_y_range'):
+                            dev.tl_x = dev.tl_x_range[0]
+                            dev.tl_y = dev.tl_y_range[0]
+                            dev.br_x = dev.tl_x_range[1]
+                            dev.br_y = dev.tl_y_range[1]
+                    except Exception as ex:
+                        print(f"Hinweis Vorschau-Grenzen: {ex}")
+
+                dev.start()
+                img = dev.snap()
+                if img is not None:
+                    img = img.copy()
+                self.finished.emit(('preview', img))
+
+            elif self.action_type == 'single_page':
+                dev.resolution = self.options.get("dpi", 300)
+                is_escl = "escl" in self.device_name.lower()
+                selected_source = self.options.get("source", "Flatbed").upper()
+                is_transparency = "TRANSPARENCY" in selected_source or "TPU" in selected_source
+                selection = self.extra_params.get("selection")
+                has_preview = self.extra_params.get("has_preview", False)
+
+                if selection and not is_escl and not is_transparency and has_preview:
+                    try:
+                        x1, y1, x2, y2 = selection
+                        w_pixel, h_pixel = self.extra_params.get("preview_size", (1240, 1754))
+
+                        min_x = dev.tl_x_range[0] if hasattr(dev, 'tl_x_range') else 0.0
+                        max_x = dev.tl_x_range[1] if hasattr(dev, 'tl_x_range') else 215.9
+                        min_y = dev.tl_y_range[0] if hasattr(dev, 'tl_y_range') else 0.0
+                        max_y = dev.tl_y_range[1] if hasattr(dev, 'tl_y_range') else 297.0
+
+                        span_x = max_x - min_x
+                        span_y = max_y - min_y
+
+                        off_x = self.options.get("offset_x", 0.0)
+                        off_y = self.options.get("offset_y", 0.0)
+
+                        calc_tl_x = min_x + (x1 / w_pixel) * span_x + off_x
+                        calc_tl_y = min_y + (y1 / h_pixel) * span_y + off_y
+                        calc_br_x = min_x + (x2 / w_pixel) * span_x + off_x
+                        calc_br_y = min_y + (y2 / h_pixel) * span_y + off_y
+
+                        dev.tl_x = float(max(min_x, min(calc_tl_x, max_x)))
+                        dev.tl_y = float(max(min_y, min(calc_tl_y, max_y)))
+                        dev.br_x = float(max(min_x, min(calc_br_x, max_x)))
+                        dev.br_y = float(max(min_y, min(calc_br_y, max_y)))
+                    except Exception as ex:
+                        print(f"Hinweis Auswahl-Grenzen: {ex}")
+                else:
+                    try:
+                        if hasattr(dev, 'tl_x_range') and hasattr(dev, 'tl_y_range'):
+                            dev.tl_x = dev.tl_x_range[0]
+                            dev.tl_y = dev.tl_y_range[0]
+                            dev.br_x = dev.tl_x_range[1]
+                            dev.br_y = dev.tl_y_range[1]
+                    except Exception as ex:
+                        print(f"Hinweis Volles Fenster: {ex}")
+
+                dev.start()
+                scanned_img = dev.snap()
+
+                if scanned_img is not None and selection and (is_escl or is_transparency) and has_preview:
+                    x1, y1, x2, y2 = selection
+                    w_prev, h_prev = self.extra_params.get("preview_size", (1240, 1754))
+                    w_scan, h_scan = scanned_img.size
+
+                    crop_x1 = int((x1 / w_prev) * w_scan)
+                    crop_y1 = int((y1 / h_prev) * h_scan)
+                    crop_x2 = int((x2 / w_prev) * w_scan)
+                    crop_y2 = int((y2 / h_prev) * h_scan)
+
+                    scanned_img = scanned_img.crop((crop_x1, crop_y1, crop_x2, crop_y2))
+
+                if scanned_img is not None:
+                    scanned_img = scanned_img.copy()
+
+                self.finished.emit(('single_page', scanned_img))
+
+            elif self.action_type == 'adf':
+                want_duplex = self.options.get("duplex", False)
+                manual_pass = self.extra_params.get("manual_pass", 0)  # 0=normal/Vorderseite, 2=Rückseite
+
+                # Beim manuellen 2. Durchgang erzwingen wir Simplex-ADF
+                effective_duplex = want_duplex if manual_pass == 0 else False
+                hw_duplex = self._configure_adf_source_and_duplex(dev, effective_duplex)
+
+                dev.resolution = self.options.get("dpi", 300)
+                scanned_pages = []
+
+                page_limit = 200  # Sicherheitsschleife (bei Duplex bis zu 100 Blätter = 200 Seiten)
+                for _ in range(page_limit):
+                    try:
+                        self._apply_full_adf_area(dev)
+
+                        dev.start()
+                        time.sleep(0.4)
+
+                        scanned_img = dev.snap()
+
+                        if scanned_img is not None and scanned_img.width > 0 and scanned_img.height > 0:
+                            scanned_pages.append(scanned_img.copy())
+                        else:
+                            break
+                    except Exception as e:
+                        print(f"ADF Stapelende erreicht: {e}")
+                        break
+
+                self.finished.emit(('adf', {
+                    'pages': scanned_pages,
+                    'want_duplex': want_duplex,
+                    'hw_duplex': hw_duplex,
+                    'manual_pass': manual_pass
+                }))
+
+        except Exception as e:
+            self.error.emit(str(e))
+        finally:
+            if dev:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+    def run_demo_mode(self):
+        if self.action_type == 'preview':
+            img = Image.new("RGB", (1240, 1754), color=(255, 255, 255))
+            self.finished.emit(('preview', img))
+        elif self.action_type == 'single_page':
+            preview_img = self.extra_params.get("preview_img")
+            selection = self.extra_params.get("selection")
+            if selection and preview_img:
+                scanned_img = preview_img.crop(selection)
+            elif preview_img:
+                scanned_img = preview_img.copy()
+            else:
+                scanned_img = Image.new("RGB", (2480, 3508), (255, 255, 255))
+            self.finished.emit(('single_page', scanned_img))
+        elif self.action_type == 'adf':
+            preview_img = self.extra_params.get("preview_img")
+            want_duplex = self.options.get("duplex", False)
+            manual_pass = self.extra_params.get("manual_pass", 0)
+            img1 = preview_img.copy() if preview_img else Image.new("RGB", (1240, 1754), (255, 255, 255))
+            pages = [img1, img1.copy()] if (want_duplex and manual_pass == 0) else [img1]
+            self.finished.emit(('adf', {
+                'pages': pages,
+                'want_duplex': want_duplex,
+                'hw_duplex': want_duplex,
+                'manual_pass': manual_pass
+            }))
+
+
+class SaveWorker(QThread):
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(str)
+    error = pyqtSignal(str)
+
+    def __init__(self, scanned_pages, file_path, selected_filter, dpi_val, chk_ocr, has_pypdf):
+        super().__init__()
+        self.scanned_pages = scanned_pages
+        self.file_path = file_path
+        self.selected_filter = selected_filter
+        self.dpi_val = dpi_val
+        self.chk_ocr = chk_ocr
+        self.has_pypdf = has_pypdf
+
+    def run(self):
+        try:
+            total = len(self.scanned_pages)
+            base, ext = os.path.splitext(self.file_path)
+
+            if ext.lower() == ".pdf":
+                if self.chk_ocr:
+                    if self.has_pypdf:
+                        writer = PdfWriter()
+                        for idx, img in enumerate(self.scanned_pages):
+                            self.progress.emit(idx + 1, f"Führe OCR aus (Seite {idx + 1} von {total})...")
+                            pdf_bytes = run_native_ocr_pdf(img, lang="deu+eng")
+                            reader = PdfReader(io.BytesIO(pdf_bytes))
+                            writer.add_page(reader.pages[0])
+
+                        self.progress.emit(total, "Speichere PDF-Dokument...")
+                        with open(self.file_path, "wb") as f:
+                            writer.write(f)
+                    else:
+                        self.progress.emit(total, "Speichere PDF ohne OCR (pypdf fehlt)...")
+                        formatted_pages = [img.convert("RGB") for img in self.scanned_pages]
+                        formatted_pages[0].save(
+                            self.file_path, "PDF",
+                            resolution=self.dpi_val[0],
+                            dpi=self.dpi_val,
+                            save_all=True,
+                            append_images=formatted_pages[1:]
+                        )
+                else:
+                    self.progress.emit(total, "Speichere PDF-Dokument...")
+                    formatted_pages = [img.convert("RGB") for img in self.scanned_pages]
+                    formatted_pages[0].save(
+                        self.file_path, "PDF",
+                        resolution=self.dpi_val[0],
+                        dpi=self.dpi_val,
+                        save_all=True,
+                        append_images=formatted_pages[1:]
+                    )
+            else:
+                for idx, img in enumerate(self.scanned_pages):
+                    self.progress.emit(idx + 1, f"Speichere Bild {idx + 1} von {total}...")
+                    out_path = f"{base}_{idx+1}{ext}" if total > 1 else self.file_path
+                    if ext.lower() in [".jpg", ".jpeg"]:
+                        img.convert("RGB").save(out_path, "JPEG", quality=95, dpi=self.dpi_val)
+                    else:
+                        img.save(out_path, dpi=self.dpi_val)
+
+            self.finished.emit(f"{total} Datei(en) erfolgreich gespeichert!")
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class StartSplashScreen(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint)
+        self.setFixedSize(450, 200)
+        self.setStyleSheet("""
+            QWidget {
+                background-color: #20242A;
+                border: 2px solid #0078D7;
+                border-radius: 8px;
+            }
+            QLabel {
+                color: #FFFFFF;
+                border: none;
+            }
+            QProgressBar {
+                border: 1px solid #444;
+                border-radius: 3px;
+                text-align: center;
+                background-color: #111;
+            }
+            QProgressBar::chunk {
+                background-color: #0078D7;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(25, 25, 25, 25)
+
+        self.lbl_title = QLabel("Vectro")
+        title_font = QFont()
+        title_font.setPointSize(16)
+        title_font.setBold(True)
+        self.lbl_title.setFont(title_font)
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.lbl_status = QLabel("Suche nach Scannern (SANE)...")
+        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_status.setStyleSheet("color: #CCCCCC; font-size: 13px;")
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedHeight(10)
+
+        layout.addWidget(self.lbl_title)
+        layout.addSpacing(15)
+        layout.addWidget(self.lbl_status)
+        layout.addSpacing(10)
+        layout.addWidget(self.progress)
+
+        if QApplication.primaryScreen():
+            geo = QApplication.primaryScreen().geometry()
+            self.move((geo.width() - 450) // 2, (geo.height() - 200) // 2)
+
+    def set_status(self, text):
+        self.lbl_status.setText(text)
+
+
+def run_native_ocr_pdf(pil_img, lang="deu+eng"):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        input_img_path = os.path.join(tmp_dir, "input.png")
+        output_pdf_base = os.path.join(tmp_dir, "output")
+        output_pdf_path = output_pdf_base + ".pdf"
+
+        pil_img.save(input_img_path, format="PNG")
+
+        app_dir = os.environ.get("APPDIR")
+        tesseract_bin = "tesseract"
+        env = os.environ.copy()
+
+        if app_dir:
+            tesseract_bin = os.path.join(app_dir, "usr", "bin", "tesseract")
+            env["TESSDATA_PREFIX"] = os.path.join(app_dir, "usr", "share", "tessdata")
+            lib_path = os.path.join(app_dir, "usr", "lib")
+            if "LD_LIBRARY_PATH" in env:
+                env["LD_LIBRARY_PATH"] = f"{lib_path}:{env['LD_LIBRARY_PATH']}"
+            else:
+                env["LD_LIBRARY_PATH"] = lib_path
+
+        cmd = [
+            tesseract_bin,
+            input_img_path,
+            output_pdf_base,
+            "-l", lang,
+            "pdf"
+        ]
+
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+        if result.returncode != 0:
+            raise RuntimeError(f"Tesseract OCR-Fehler:\n{result.stderr.decode('utf-8')}")
+
+        with open(output_pdf_path, "rb") as f:
+            return f.read()
+
+
+class ImageProcessor:
+    @staticmethod
+    def invert_negative(pil_img):
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+        return ImageOps.invert(pil_img)
+
+    @staticmethod
+    def deskew(pil_img):
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+
+        cv_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+
+        edges = cv2.Canny(gray, 50, 150, apertureSize=3)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, 100, minLineLength=100, maxLineGap=10)
+
+        if lines is None:
+            return pil_img
+
+        angles = []
+        for line in lines:
+            x1, y1, x2, y2 = line[0]
+            angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
+            if -45 < angle < 45:
+                angles.append(angle)
+
+        if not angles:
+            return pil_img
+
+        median_angle = float(np.median(angles))
+
+        if abs(median_angle) > 0.2:
+            (h, w) = cv_img.shape[:2]
+            center = (w // 2, h // 2)
+            M = cv2.getRotationMatrix2D(center, median_angle, 1.0)
+            rotated = cv2.warpAffine(cv_img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            return Image.fromarray(cv2.cvtColor(rotated, cv2.COLOR_BGR2RGB))
+
+        return pil_img
+
+    @staticmethod
+    def extract_photos(pil_img):
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+
+        cv_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+        h_img, w_img = cv_img.shape[:2]
+
+        kernel_size = max(5, int(min(h_img, w_img) * 0.01))
+        if kernel_size % 2 == 0:
+            kernel_size += 1
+
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blurred, 30, 120)
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_size, kernel_size))
+        closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        extracted_photos = []
+
+        min_area = (h_img * w_img) * 0.02
+        contours = sorted(contours, key=lambda c: cv2.boundingRect(c)[1])
+
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area > min_area:
+                rect = cv2.minAreaRect(c)
+                box = cv2.boxPoints(rect)
+                box = np.float32(box)
+
+                s = box.sum(axis=1)
+                diff = np.diff(box, axis=1)
+
+                rect_pts = np.zeros((4, 2), dtype="float32")
+                rect_pts[0] = box[np.argmin(s)]
+                rect_pts[2] = box[np.argmax(s)]
+                rect_pts[1] = box[np.argmin(diff)]
+                rect_pts[3] = box[np.argmax(diff)]
+
+                width_a = np.linalg.norm(rect_pts[2] - rect_pts[3])
+                width_b = np.linalg.norm(rect_pts[1] - rect_pts[0])
+                maxWidth = max(int(width_a), int(width_b))
+
+                height_a = np.linalg.norm(rect_pts[1] - rect_pts[2])
+                height_b = np.linalg.norm(rect_pts[0] - rect_pts[3])
+                maxHeight = max(int(height_a), int(height_b))
+
+                if maxWidth < (w_img * 0.05) or maxHeight < (h_img * 0.05):
+                    continue
+
+                dst_pts = np.array([
+                    [0, 0],
+                    [maxWidth - 1, 0],
+                    [maxWidth - 1, maxHeight - 1],
+                    [0, maxHeight - 1]], dtype="float32")
+
+                M = cv2.getPerspectiveTransform(rect_pts, dst_pts)
+                warped = cv2.warpPerspective(cv_img, M, (maxWidth, maxHeight))
+
+                if maxWidth > maxHeight:
+                    warped = cv2.rotate(warped, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+                photo_pil = Image.fromarray(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB))
+                extracted_photos.append(photo_pil)
+
+        return extracted_photos if extracted_photos else [pil_img]
+
+    @staticmethod
+    def adjust_brightness_contrast(pil_img, brightness=1.0, contrast=1.0):
+        if brightness != 1.0:
+            enhancer = ImageEnhance.Brightness(pil_img)
+            pil_img = enhancer.enhance(brightness)
+        if contrast != 1.0:
+            enhancer = ImageEnhance.Contrast(pil_img)
+            pil_img = enhancer.enhance(contrast)
+        return pil_img
+
+
+class HandleItem(QGraphicsRectItem):
+    def __init__(self, position_flags, parent=None):
+        super().__init__(-5, -5, 10, 10, parent)
+        self.position_flags = position_flags
+        self.setBrush(QBrush(QColor(0, 120, 215)))
+        self.setPen(QPen(Qt.GlobalColor.white, 1))
+        self.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemIsMovable, False)
+
+        if position_flags in ("top-left", "bottom-right"):
+            self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
+        elif position_flags in ("top-right", "bottom-left"):
+            self.setCursor(QCursor(Qt.CursorShape.SizeBDiagCursor))
+        elif position_flags in ("top", "bottom"):
+            self.setCursor(QCursor(Qt.CursorShape.SizeVerCursor))
+        elif position_flags in ("left", "right"):
+            self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+
+
+class ResizableRectItem(QGraphicsRectItem):
+    def __init__(self, rect, parent=None):
+        super().__init__(rect, parent)
+        self.setPen(QPen(QColor(0, 120, 215), 2, Qt.PenStyle.DashLine))
+        self.setBrush(QBrush(QColor(0, 120, 215, 40)))
+        self.setFlags(
+            QGraphicsRectItem.GraphicsItemFlag.ItemIsMovable |
+            QGraphicsRectItem.GraphicsItemFlag.ItemIsSelectable |
+            QGraphicsRectItem.GraphicsItemFlag.ItemSendsGeometryChanges
+        )
+
+        self.handles = {}
+        for flags in ["top-left", "top", "top-right", "right", "bottom-right", "bottom", "bottom-left", "left"]:
+            self.handles[flags] = HandleItem(flags, self)
+
+        self.update_handles()
+        self.active_handle = None
+        self.drag_start_rect = None
+
+    def update_handles(self):
+        r = self.rect()
+        self.handles["top-left"].setPos(r.left(), r.top())
+        self.handles["top"].setPos(r.center().x(), r.top())
+        self.handles["top-right"].setPos(r.right(), r.top())
+        self.handles["right"].setPos(r.right(), r.center().y())
+        self.handles["bottom-right"].setPos(r.right(), r.bottom())
+        self.handles["bottom"].setPos(r.center().x(), r.bottom())
+        self.handles["bottom-left"].setPos(r.left(), r.bottom())
+        self.handles["left"].setPos(r.left(), r.center().y())
+
+    def setRect(self, rect):
+        super().setRect(rect)
+        self.update_handles()
+
+    def mousePressEvent(self, event):
+        item = self.scene().itemAt(event.scenePos(), self.transform())
+        if isinstance(item, HandleItem):
+            self.active_handle = item.position_flags
+            self.drag_start_rect = self.rect()
+            event.accept()
+        else:
+            self.active_handle = None
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.active_handle and self.drag_start_rect:
+            pos = event.pos()
+            r = QRectF(self.drag_start_rect)
+
+            if "left" in self.active_handle:
+                r.setLeft(min(pos.x(), r.right() - 10))
+            if "right" in self.active_handle:
+                r.setRight(max(pos.x(), r.left() + 10))
+            if "top" in self.active_handle:
+                r.setTop(min(pos.y(), r.bottom() - 10))
+            if "bottom" in self.active_handle:
+                r.setBottom(max(pos.y(), r.top() + 10))
+
+            self.setRect(r.normalized())
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+            self.update_handles()
+
+    def mouseReleaseEvent(self, event):
+        self.active_handle = None
+        self.drag_start_rect = None
+        super().mouseReleaseEvent(event)
+
+
+class PreviewGraphicsView(QGraphicsView):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.scene = QGraphicsScene(self)
+        self.setScene(self.scene)
+        self.pixmap_item = None
+        self.selection_item = None
+        self.start_point = None
+        self.is_drawing = False
+
+    def set_image(self, pil_image):
+        self.scene.clear()
+        self.selection_item = None
+        if not pil_image:
+            return
+
+        rgb_img = pil_image.convert("RGBA")
+        im_data = rgb_img.tobytes("raw", "RGBA")
+        qim = QImage(im_data, rgb_img.width, rgb_img.height, QImage.Format.Format_RGBA8888)
+        pixmap = QPixmap.fromImage(qim)
+
+        self.pixmap_item = QGraphicsPixmapItem(pixmap)
+        self.scene.addItem(self.pixmap_item)
+        self.scene.setSceneRect(QRectF(pixmap.rect()))
+        self.fitInView(self.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def mousePressEvent(self, event):
+        item = self.itemAt(event.pos())
+        if isinstance(item, HandleItem) or isinstance(item, ResizableRectItem):
+            super().mousePressEvent(event)
+            return
+
+        if self.pixmap_item and event.button() == Qt.MouseButton.LeftButton:
+            scene_pos = self.mapToScene(event.pos())
+            if self.pixmap_item.boundingRect().contains(scene_pos):
+                self.start_point = scene_pos
+                self.is_drawing = True
+                if self.selection_item:
+                    self.scene.removeItem(self.selection_item)
+                    self.selection_item = None
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.is_drawing and self.start_point:
+            current_pos = self.mapToScene(event.pos())
+            rect = QRectF(self.start_point, current_pos).normalized()
+            rect = rect.intersected(self.pixmap_item.boundingRect())
+
+            if not self.selection_item:
+                self.selection_item = ResizableRectItem(rect)
+                self.scene.addItem(self.selection_item)
+            else:
+                self.selection_item.setRect(rect)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.is_drawing:
+            self.is_drawing = False
+            return
+        super().mouseReleaseEvent(event)
+
+    def get_selection_rect(self):
+        if self.selection_item and self.pixmap_item:
+            rect = self.selection_item.mapToScene(self.selection_item.rect()).boundingRect()
+            rect = rect.intersected(self.pixmap_item.boundingRect())
+            return (int(rect.left()), int(rect.top()), int(rect.right()), int(rect.bottom()))
+        return None
+
+
+class ScannerApp(QMainWindow):
+    def __init__(self, devices):
+        super().__init__()
+        self.setWindowTitle("Vectro Scan")
+        self.resize(1150, 850)
+
+        self.devices = devices
+        self.profiles = load_user_profiles()
+        self.preview_pil_image = None
+        self.selected_format = "PDF"
+        self.scanned_pages = []
+        self.manual_duplex_front_pages = []
+        self.active_worker = None
+        self.save_worker = None
+        self.progress_dialog = None
+
+        self.init_ui()
+
+    def init_ui(self):
+        main_widget = QWidget()
+        self.setCentralWidget(main_widget)
+        main_layout = QHBoxLayout(main_widget)
+
+        # === LINKE SEITENLEISTE (Steuerung) ===
+        sidebar_layout = QVBoxLayout()
+        sidebar_widget = QWidget()
+        sidebar_widget.setFixedWidth(340)
+        sidebar_widget.setLayout(sidebar_layout)
+
+        # 1. Profile
+        profile_group = QGroupBox("Scan-Profil")
+        prof_layout = QHBoxLayout()
+        self.profile_combo = QComboBox()
+        self.profile_combo.addItems(self.profiles.keys())
+        self.profile_combo.currentTextChanged.connect(self.load_profile)
+
+        btn_save_prof = QPushButton()
+        btn_save_prof.setIcon(get_pixmap_icon("vectro-save"))
+        btn_save_prof.setToolTip("Aktuelle Einstellungen speichern")
+        btn_save_prof.clicked.connect(self.save_custom_profile)
+
+        prof_layout.addWidget(self.profile_combo)
+        prof_layout.addWidget(btn_save_prof)
+        profile_group.setLayout(prof_layout)
+        sidebar_layout.addWidget(profile_group)
+
+        # 2. Hardware / Einstellungen
+        hw_group = QGroupBox("Hardware")
+        hw_layout = QFormLayout()
+        self.device_combo = QComboBox()
+        self.populate_devices()
+
+        self.source_combo = QComboBox()
+        self.populate_default_sources()
+        self.source_combo.currentTextChanged.connect(self.on_source_changed)
+
+        self.chk_duplex = QCheckBox("Doppelseitig scannen (ADF Duplex)")
+        self.chk_duplex.setToolTip(
+            "Nutzt Hardware-Duplex (falls vom Scanner unterstützt) oder führt durch manuelles Wenden des Stapels."
+        )
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Farbe", "color")
+        self.mode_combo.addItem("Graustufen", "gray")
+        self.mode_combo.addItem("Schwarz/Weiß (Lineart)", "lineart")
+
+        self.dpi_spin = QSpinBox()
+        self.dpi_spin.setRange(75, 4800)
+        self.dpi_spin.setSingleStep(150)
+        self.dpi_spin.setSuffix(" DPI")
+
+        hw_layout.addRow("Scanner:", self.device_combo)
+        hw_layout.addRow("Quelle:", self.source_combo)
+        hw_layout.addRow("", self.chk_duplex)
+        hw_layout.addRow("Modus:", self.mode_combo)
+        hw_layout.addRow("Auflösung:", self.dpi_spin)
+        hw_group.setLayout(hw_layout)
+        sidebar_layout.addWidget(hw_group)
+
+        # 3. Optimierung & OCR
+        proc_group = QGroupBox("Optimierung, OCR & Film")
+        proc_layout = QVBoxLayout()
+
+        self.chk_invert = QCheckBox("Negativ invertieren (Negativ -> Positiv)")
+        self.chk_deskew = QCheckBox("Geraderücken (Deskew)")
+        self.chk_autocrop = QCheckBox("Foto/Film Auto-Erkennung & Zuschnitt")
+        self.chk_ocr = QCheckBox("Durchsuchbares PDF (OCR)")
+
+        adj_layout = QFormLayout()
+        self.spin_brightness = QDoubleSpinBox()
+        self.spin_brightness.setRange(0.5, 2.0)
+        self.spin_brightness.setSingleStep(0.1)
+
+        self.spin_contrast = QDoubleSpinBox()
+        self.spin_contrast.setRange(0.5, 2.0)
+        self.spin_contrast.setSingleStep(0.1)
+
+        self.spin_offset_x = QDoubleSpinBox()
+        self.spin_offset_x.setRange(-50.0, 50.0)
+        self.spin_offset_x.setSingleStep(1.0)
+        self.spin_offset_x.setSuffix(" mm")
+
+        self.spin_offset_y = QDoubleSpinBox()
+        self.spin_offset_y.setRange(-50.0, 50.0)
+        self.spin_offset_y.setSingleStep(1.0)
+        self.spin_offset_y.setSuffix(" mm")
+
+        adj_layout.addRow("Helligkeit:", self.spin_brightness)
+        adj_layout.addRow("Kontrast:", self.spin_contrast)
+        adj_layout.addRow("Offset X:", self.spin_offset_x)
+        adj_layout.addRow("Offset Y:", self.spin_offset_y)
+
+        proc_layout.addWidget(self.chk_invert)
+        proc_layout.addWidget(self.chk_deskew)
+        proc_layout.addWidget(self.chk_autocrop)
+        proc_layout.addWidget(self.chk_ocr)
+        proc_layout.addLayout(adj_layout)
+        proc_group.setLayout(proc_layout)
+        sidebar_layout.addWidget(proc_group)
+
+        # 4. Mehrseiten-Steuerung & Buttons
+        scan_group = QGroupBox("Aktionen")
+        scan_layout = QVBoxLayout()
+
+        button_style = """
+            QPushButton {
+                text-align: left;
+                padding-left: 25px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+            }
+        """
+
+        self.btn_preview = QPushButton(" 1. Vorschau scannen")
+        self.btn_preview.setIcon(get_pixmap_icon("vectro-preview"))
+        self.btn_preview.setStyleSheet(button_style + "font-weight: bold;")
+        self.btn_preview.clicked.connect(self.scan_preview)
+
+        self.btn_add_page = QPushButton(" 2. Seite / Stapel erfassen")
+        self.btn_add_page.setIcon(get_pixmap_icon("vectro-add"))
+        self.btn_add_page.setStyleSheet(
+            button_style + "font-weight: bold; background-color: #0078D7; color: white; padding-top: 10px; padding-bottom: 10px;"
+        )
+        self.btn_add_page.clicked.connect(self.start_scan_process)
+
+        self.lbl_page_count = QLabel("Gescannte Seiten: 0")
+        self.lbl_page_count.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_page_count.setStyleSheet("font-weight: bold; padding-left: 25px; margin-top: 4px; margin-bottom: 4px;")
+
+        self.btn_save_document = QPushButton(" 3. Dokument speichern")
+        self.btn_save_document.setIcon(get_pixmap_icon("vectro-save"))
+        self.btn_save_document.setStyleSheet(
+            button_style + "font-weight: bold; background-color: #107C41; color: white; padding-top: 10px; padding-bottom: 10px;"
+        )
+        self.btn_save_document.clicked.connect(self.save_final_document)
+
+        self.btn_reset_pages = QPushButton(" Liste zurücksetzen")
+        self.btn_reset_pages.setIcon(get_pixmap_icon("vectro-reset"))
+        self.btn_reset_pages.setStyleSheet(button_style)
+        self.btn_reset_pages.clicked.connect(self.reset_pages)
+
+        self.btn_quit = QPushButton(" Beenden")
+        self.btn_quit.setIcon(get_pixmap_icon("vectro-quit"))
+        self.btn_quit.setStyleSheet(
+            button_style + """
+                QPushButton {
+                    background-color: #D13438;
+                    color: white;
+                    font-weight: bold;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                }
+                QPushButton:hover {
+                    background-color: #A80000;
+                }
+            """
+        )
+        self.btn_quit.clicked.connect(self.quit_application)
+
+        scan_layout.addWidget(self.btn_preview)
+        scan_layout.addWidget(self.btn_add_page)
+        scan_layout.addWidget(self.lbl_page_count)
+        scan_layout.addWidget(self.btn_save_document)
+        scan_layout.addWidget(self.btn_reset_pages)
+        scan_layout.addSpacing(10)
+        scan_layout.addWidget(self.btn_quit)
+
+        scan_group.setLayout(scan_layout)
+        sidebar_layout.addWidget(scan_group)
+        sidebar_layout.addStretch()
+
+        # === RECHTER BEREICH (Vorschau + Thumbnail-Leiste) ===
+        right_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # 1. Haupt-Vorschau
+        self.preview_view = PreviewGraphicsView()
+        right_splitter.addWidget(self.preview_view)
+
+        # 2. Thumbnail-Seitenleiste für erfasste Seiten
+        thumb_container = QWidget()
+        thumb_layout = QVBoxLayout(thumb_container)
+        thumb_layout.setContentsMargins(0, 0, 0, 0)
+
+        lbl_thumbs = QLabel("Seitenübersicht")
+        lbl_thumbs.setStyleSheet("font-weight: bold; padding: 4px;")
+
+        self.thumbnail_list = QListWidget()
+        self.thumbnail_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.thumbnail_list.setIconSize(QSize(90, 120))
+        self.thumbnail_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.thumbnail_list.setFixedWidth(150)
+        self.thumbnail_list.setStyleSheet("""
+            QListWidget {
+                background-color: #1E1E1E;
+                border: 1px solid #444;
+            }
+            QListWidget::item {
+                background-color: #2D2D2D;
+                border: 1px solid #444;
+                border-radius: 4px;
+                margin: 4px;
+                padding: 2px;
+                color: white;
+            }
+            QListWidget::item:selected {
+                border: 2px solid #0078D7;
+                background-color: #333333;
+            }
+        """)
+        self.thumbnail_list.itemClicked.connect(self.on_thumbnail_clicked)
+        self.thumbnail_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.thumbnail_list.customContextMenuRequested.connect(self.show_thumbnail_context_menu)
+
+        thumb_layout.addWidget(lbl_thumbs)
+        thumb_layout.addWidget(self.thumbnail_list)
+
+        right_splitter.addWidget(thumb_container)
+        right_splitter.setSizes([700, 160])
+
+        main_layout.addWidget(sidebar_widget)
+        main_layout.addWidget(right_splitter)
+
+        self.load_profile(self.profile_combo.currentText())
+
+    def populate_devices(self):
+        self.device_combo.clear()
+        if self.devices:
+            for dev in self.devices:
+                self.device_combo.addItem(f"{dev[1]} {dev[2]}", dev[0])
+        else:
+            self.device_combo.addItem("Demo / Kein Scanner gefunden", None)
+
+    def populate_default_sources(self):
+        self.source_combo.clear()
+        self.source_combo.addItem("Flachbett", "Flatbed")
+        self.source_combo.addItem("Einzug (ADF)", "ADF")
+        self.source_combo.addItem("Durchlichteinheit (TPU)", "Transparency")
+
+    def on_source_changed(self):
+        src = str(self.source_combo.currentData() or self.source_combo.currentText()).upper()
+        is_adf = "ADF" in src or "FEEDER" in src
+        self.chk_duplex.setEnabled(is_adf)
+        if is_adf:
+            self.btn_preview.setEnabled(False)
+            self.btn_preview.setToolTip("Vorschau ist bei ADF-Einzug deaktiviert.")
+        else:
+            self.btn_preview.setEnabled(True)
+            self.btn_preview.setToolTip("")
+
+    def load_profile(self, profile_name):
+        if profile_name in self.profiles:
+            p = self.profiles[profile_name]
+            self.dpi_spin.setValue(p.get("dpi", 300))
+
+            idx_mode = self.mode_combo.findData(p.get("mode", "color"))
+            if idx_mode >= 0:
+                self.mode_combo.setCurrentIndex(idx_mode)
+
+            src_val = p.get("source", "Flatbed")
+            idx_src = self.source_combo.findData(src_val)
+            if idx_src >= 0:
+                self.source_combo.setCurrentIndex(idx_src)
+            else:
+                self.source_combo.setCurrentText(src_val)
+
+            self.chk_duplex.setChecked(p.get("duplex", False))
+            self.chk_invert.setChecked(p.get("invert_negative", False))
+            self.chk_ocr.setChecked(p.get("ocr", False))
+            self.chk_deskew.setChecked(p.get("deskew", False))
+            self.chk_autocrop.setChecked(p.get("autocrop", False))
+            self.spin_brightness.setValue(p.get("brightness", 1.0))
+            self.spin_contrast.setValue(p.get("contrast", 1.0))
+            self.spin_offset_x.setValue(p.get("offset_x", 0.0))
+            self.spin_offset_y.setValue(p.get("offset_y", 0.0))
+            self.selected_format = p.get("format", "PDF")
+            self.on_source_changed()
+
+    def save_custom_profile(self):
+        name, ok = QInputDialog.getText(self, "Profil speichern", "Name für das neue Profil:")
+        if ok and name:
+            self.profiles[name] = {
+                "dpi": self.dpi_spin.value(),
+                "mode": self.mode_combo.currentData(),
+                "source": self.source_combo.currentData() or self.source_combo.currentText(),
+                "duplex": self.chk_duplex.isChecked(),
+                "invert_negative": self.chk_invert.isChecked(),
+                "format": self.selected_format,
+                "ocr": self.chk_ocr.isChecked(),
+                "deskew": self.chk_deskew.isChecked(),
+                "autocrop": self.chk_autocrop.isChecked(),
+                "brightness": self.spin_brightness.value(),
+                "contrast": self.spin_contrast.value(),
+                "offset_x": self.spin_offset_x.value(),
+                "offset_y": self.spin_offset_y.value()
+            }
+            save_user_profiles(self.profiles)
+
+            if self.profile_combo.findText(name) == -1:
+                self.profile_combo.addItem(name)
+            self.profile_combo.setCurrentText(name)
+            QMessageBox.information(self, "Erfolg", f"Profil '{name}' wurde gespeichert.")
+
+    def set_ui_busy(self, busy):
+        self.btn_preview.setEnabled(not busy)
+        self.btn_add_page.setEnabled(not busy)
+        self.btn_save_document.setEnabled(not busy)
+        self.device_combo.setEnabled(not busy)
+        self.source_combo.setEnabled(not busy)
+        self.chk_duplex.setEnabled(not busy)
+        if busy:
+            self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
+        else:
+            self.unsetCursor()
+            self.on_source_changed()
+
+    def scan_preview(self):
+        dev_name = self.device_combo.currentData()
+        options = {
+            "mode": self.mode_combo.currentData(),
+            "source": str(self.source_combo.currentData() or self.source_combo.currentText())
+        }
+
+        self.set_ui_busy(True)
+        self.active_worker = ScanWorker('preview', dev_name, options)
+        self.active_worker.finished.connect(self.on_scan_worker_finished)
+        self.active_worker.error.connect(self.on_scan_worker_error)
+        self.active_worker.start()
+
+    def start_scan_process(self, manual_pass=0):
+        src = str(self.source_combo.currentData() or self.source_combo.currentText()).upper()
+        dev_name = self.device_combo.currentData()
+        options = {
+            "mode": self.mode_combo.currentData(),
+            "source": str(self.source_combo.currentData() or self.source_combo.currentText()),
+            "duplex": self.chk_duplex.isChecked(),
+            "dpi": self.dpi_spin.value(),
+            "offset_x": self.spin_offset_x.value(),
+            "offset_y": self.spin_offset_y.value()
+        }
+
+        if "ADF" in src or "FEEDER" in src:
+            extra_params = {
+                "preview_img": self.preview_pil_image,
+                "manual_pass": manual_pass
+            }
+            action_type = 'adf'
+        else:
+            selection = self.preview_view.get_selection_rect()
+            preview_size = self.preview_pil_image.size if self.preview_pil_image else (1240, 1754)
+            extra_params = {
+                "selection": selection,
+                "has_preview": bool(self.preview_pil_image),
+                "preview_size": preview_size,
+                "preview_img": self.preview_pil_image
+            }
+            action_type = 'single_page'
+
+        self.set_ui_busy(True)
+        self.active_worker = ScanWorker(action_type, dev_name, options, extra_params)
+        self.active_worker.finished.connect(self.on_scan_worker_finished)
+        self.active_worker.error.connect(self.on_scan_worker_error)
+        self.active_worker.start()
+
+    def _prepare_processed_page(self, scanned_img, is_cropped=False, force_deskew=False):
+        """Wendet Bildoptimierung auf eine einzelne gescannte Seite an."""
+        if scanned_img.mode != "RGB":
+            scanned_img = scanned_img.convert("RGB")
+
+        if self.chk_invert.isChecked():
+            scanned_img = ImageProcessor.invert_negative(scanned_img)
+
+        if self.chk_autocrop.isChecked() and not is_cropped:
+            extracted_images = ImageProcessor.extract_photos(scanned_img)
+        else:
+            extracted_images = [scanned_img]
+
+        processed = []
+        for img in extracted_images:
+            if (self.chk_deskew.isChecked() and not is_cropped) or force_deskew:
+                img = ImageProcessor.deskew(img)
+
+            img = ImageProcessor.adjust_brightness_contrast(
+                img,
+                brightness=self.spin_brightness.value(),
+                contrast=self.spin_contrast.value()
+            )
+            processed.append(img)
+        return processed
+
+    def on_scan_worker_finished(self, result_data):
+        self.set_ui_busy(False)
+        action_type, data = result_data
+
+        if action_type == 'preview':
+            self.preview_pil_image = data
+            if self.chk_invert.isChecked():
+                self.preview_pil_image = ImageProcessor.invert_negative(self.preview_pil_image)
+            self.preview_view.set_image(self.preview_pil_image)
+            if not self.device_combo.currentData():
+                QMessageBox.information(self, "Demo-Modus", "Demo-Vorschau geladen.")
+
+        elif action_type == 'single_page':
+            scanned_img = data
+            selection = self.preview_view.get_selection_rect()
+            pages_before = len(self.scanned_pages)
+            self.process_and_add_image(scanned_img, is_cropped=bool(selection))
+            added_count = len(self.scanned_pages) - pages_before
+
+            if not self.device_combo.currentData():
+                QMessageBox.information(self, "Demo-Modus", "Simulierter Scan abgeschlossen.")
+            else:
+                QMessageBox.information(
+                    self, "Erfassung erfolgreich",
+                    f"Es wurde(n) {added_count} Foto(s)/Seite(n) erfasst!\n"
+                    f"Gesamtanzahl im Speicher: {len(self.scanned_pages)}"
+                )
+
+        elif action_type == 'adf':
+            raw_pages = data.get('pages', [])
+            want_duplex = data.get('want_duplex', False)
+            hw_duplex = data.get('hw_duplex', False)
+            manual_pass = data.get('manual_pass', 0)
+
+            valid_raw = [p for p in raw_pages if p is not None and p.width > 0 and p.height > 0]
+
+            if not valid_raw:
+                if manual_pass == 2 and self.manual_duplex_front_pages:
+                    # Rückseiten wurden abgebrochen/leer -> Vorderseiten trotzdem übernehmen
+                    for img in self.manual_duplex_front_pages:
+                        self.scanned_pages.append(img)
+                    self.manual_duplex_front_pages.clear()
+                    self.refresh_thumbnails()
+                    self.lbl_page_count.setText(f"Gescannte Seiten: {len(self.scanned_pages)}")
+                QMessageBox.warning(
+                    self, "ADF Leer",
+                    "Keine Seiten erfasst. Bitte prüfe den Papiereinzug."
+                )
+                return
+
+            # Fall A: Manueller Duplex – 1. Durchgang (Vorderseiten) auf einem Simplex-ADF
+            if want_duplex and not hw_duplex and manual_pass == 0:
+                front_processed = []
+                for raw in valid_raw:
+                    front_processed.extend(self._prepare_processed_page(raw, force_deskew=True))
+
+                self.manual_duplex_front_pages = front_processed
+                reply = QMessageBox.question(
+                    self,
+                    "Manueller Duplex – Schritt 2/2",
+                    f"Es wurden {len(front_processed)} Vorderseite(n) erfasst.\n\n"
+                    "Dein Scanner unterstützt keinen automatischen Hardware-Duplex.\n"
+                    "Bitte nimm den Stapel aus dem Ausgabefach, wende ihn und lege ihn für die Rückseiten wieder in den ADF-Einzug.\n\n"
+                    "Klicke auf 'Yes', um jetzt die Rückseiten einzuziehen (oder 'No', um nur die Vorderseiten zu behalten).",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self.start_scan_process(manual_pass=2)
+                    return
+                else:
+                    for img in self.manual_duplex_front_pages:
+                        self.scanned_pages.append(img)
+                    self.manual_duplex_front_pages.clear()
+                    self.refresh_thumbnails()
+                    self.lbl_page_count.setText(f"Gescannte Seiten: {len(self.scanned_pages)}")
+                    if self.scanned_pages:
+                        self.preview_view.set_image(self.scanned_pages[-1])
+                        self.thumbnail_list.setCurrentRow(len(self.scanned_pages) - 1)
+                    return
+
+            # Fall B: Manueller Duplex – 2. Durchgang (Rückseiten mit Vorderseiten verzahnen)
+            if manual_pass == 2 and self.manual_duplex_front_pages:
+                back_processed = []
+                for raw in valid_raw:
+                    back_processed.extend(self._prepare_processed_page(raw, force_deskew=True))
+
+                # Stapel wurde gewendet -> letzte Rückseite gehört zur ersten Vorderseite
+                back_reversed = list(reversed(back_processed))
+                fronts = self.manual_duplex_front_pages
+                merged = []
+                max_len = max(len(fronts), len(back_reversed))
+                for i in range(max_len):
+                    if i < len(fronts):
+                        merged.append(fronts[i])
+                    if i < len(back_reversed):
+                        merged.append(back_reversed[i])
+
+                self.manual_duplex_front_pages.clear()
+                for img in merged:
+                    self.scanned_pages.append(img)
+
+                self.refresh_thumbnails()
+                self.lbl_page_count.setText(f"Gescannte Seiten: {len(self.scanned_pages)}")
+                if self.scanned_pages:
+                    self.preview_view.set_image(self.scanned_pages[-1])
+                    self.thumbnail_list.setCurrentRow(len(self.scanned_pages) - 1)
+
+                QMessageBox.information(
+                    self, "Duplex Fertig",
+                    f"Vorder- und Rückseiten ({len(merged)} Seiten insgesamt) wurden in richtiger Reihenfolge zusammengeführt!"
+                )
+                return
+
+            # Fall C: Normaler Simplex-ADF oder echter Hardware-Duplex
+            pages_scanned = 0
+            for raw in valid_raw:
+                self.process_and_add_image(raw, force_deskew=True)
+                pages_scanned += 1
+
+            if not self.device_combo.currentData():
+                QMessageBox.information(self, "Demo-Modus", f"Simuliere ADF Scan ({pages_scanned} Seite(n))...")
+            else:
+                modus_info = " (Hardware-Duplex)" if (want_duplex and hw_duplex) else ""
+                QMessageBox.information(
+                    self, "ADF Fertig",
+                    f"Alle {pages_scanned} Seite(n){modus_info} erfolgreich erfasst!"
+                )
+
+    def on_scan_worker_error(self, err_msg):
+        self.set_ui_busy(False)
+        QMessageBox.critical(self, "Scan-Fehler", f"Fehler während des Scan-Vorgangs:\n{err_msg}")
+
+    def process_and_add_image(self, scanned_img, is_cropped=False, force_deskew=False):
+        processed = self._prepare_processed_page(scanned_img, is_cropped=is_cropped, force_deskew=force_deskew)
+        for img in processed:
+            self.scanned_pages.append(img)
+            self.add_thumbnail_item(img)
+
+        self.lbl_page_count.setText(f"Gescannte Seiten: {len(self.scanned_pages)}")
+        if self.scanned_pages:
+            self.preview_view.set_image(self.scanned_pages[-1])
+            self.thumbnail_list.setCurrentRow(len(self.scanned_pages) - 1)
+
+    def add_thumbnail_item(self, pil_img):
+        thumb = pil_img.copy()
+        thumb.thumbnail((120, 160))
+        rgba_img = thumb.convert("RGBA")
+        im_data = rgba_img.tobytes("raw", "RGBA")
+        qim = QImage(im_data, rgba_img.width, rgba_img.height, QImage.Format.Format_RGBA8888)
+        pixmap = QPixmap.fromImage(qim)
+
+        item = QListWidgetItem(QIcon(pixmap), f"Seite {self.thumbnail_list.count() + 1}")
+        self.thumbnail_list.addItem(item)
+
+    def refresh_thumbnails(self):
+        self.thumbnail_list.clear()
+        for idx, img in enumerate(self.scanned_pages):
+            thumb = img.copy()
+            thumb.thumbnail((120, 160))
+            rgba_img = thumb.convert("RGBA")
+            im_data = rgba_img.tobytes("raw", "RGBA")
+            qim = QImage(im_data, rgba_img.width, rgba_img.height, QImage.Format.Format_RGBA8888)
+            pixmap = QPixmap.fromImage(qim)
+
+            item = QListWidgetItem(QIcon(pixmap), f"Seite {idx + 1}")
+            self.thumbnail_list.addItem(item)
+
+    def on_thumbnail_clicked(self, item):
+        row = self.thumbnail_list.row(item)
+        if 0 <= row < len(self.scanned_pages):
+            self.preview_view.set_image(self.scanned_pages[row])
+
+    def show_thumbnail_context_menu(self, pos):
+        item = self.thumbnail_list.itemAt(pos)
+        if not item:
+            return
+
+        row = self.thumbnail_list.row(item)
+        menu = QMenu(self)
+
+        action_rotate = QAction("90° im Uhrzeigersinn drehen", self)
+        action_rotate.triggered.connect(lambda: self.rotate_page(row))
+
+        action_delete = QAction("Seite löschen", self)
+        action_delete.triggered.connect(lambda: self.delete_page(row))
+
+        menu.addAction(action_rotate)
+        menu.addAction(action_delete)
+        menu.exec(self.thumbnail_list.mapToGlobal(pos))
+
+    def rotate_page(self, row):
+        if 0 <= row < len(self.scanned_pages):
+            self.scanned_pages[row] = self.scanned_pages[row].rotate(-90, expand=True)
+            self.refresh_thumbnails()
+            self.preview_view.set_image(self.scanned_pages[row])
+            self.thumbnail_list.setCurrentRow(row)
+
+    def delete_page(self, row):
+        if 0 <= row < len(self.scanned_pages):
+            del self.scanned_pages[row]
+            self.refresh_thumbnails()
+            self.lbl_page_count.setText(f"Gescannte Seiten: {len(self.scanned_pages)}")
+            if self.scanned_pages:
+                new_row = min(row, len(self.scanned_pages) - 1)
+                self.thumbnail_list.setCurrentRow(new_row)
+                self.preview_view.set_image(self.scanned_pages[new_row])
+            else:
+                self.preview_view.scene.clear()
+
+    def save_final_document(self):
+        if not self.scanned_pages:
+            QMessageBox.warning(self, "Keine Seiten", "Es wurden noch keine Seiten erfasst!")
+            return
+
+        filter_pdf = "PDF Dokument (*.pdf)"
+        filter_jpg = "JPEG Bild (*.jpg)"
+        filter_png = "PNG Bild (*.png)"
+
+        if self.selected_format.upper() == "PDF" or self.chk_ocr.isChecked():
+            file_filter = f"{filter_pdf};;{filter_jpg};;{filter_png}"
+            initial_filter = filter_pdf
+        else:
+            file_filter = f"{filter_jpg};;{filter_pdf};;{filter_png}"
+            initial_filter = filter_jpg
+
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Dokument speichern", "Scan_Dokument", file_filter, initialFilter=initial_filter
+        )
+
+        if not file_path:
+            return
+
+        base, ext = os.path.splitext(file_path)
+        if not ext:
+            if "PNG" in selected_filter:
+                ext = ".png"
+            elif "JPEG" in selected_filter or "JPG" in selected_filter:
+                ext = ".jpg"
+            else:
+                ext = ".pdf"
+            file_path = base + ext
+
+        dpi_val = (float(self.dpi_spin.value()), float(self.dpi_spin.value()))
+        total_pages = len(self.scanned_pages)
+
+        self.progress_dialog = QProgressDialog("Dokument wird gespeichert...", "Abbrechen", 0, total_pages, self)
+        self.progress_dialog.setWindowTitle("Speichern & OCR")
+        self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.progress_dialog.setMinimumDuration(0)
+        self.progress_dialog.setValue(0)
+
+        self.save_worker = SaveWorker(
+            scanned_pages=self.scanned_pages,
+            file_path=file_path,
+            selected_filter=selected_filter,
+            dpi_val=dpi_val,
+            chk_ocr=self.chk_ocr.isChecked(),
+            has_pypdf=HAS_PYPDF
+        )
+        self.save_worker.progress.connect(self.on_save_progress)
+        self.save_worker.finished.connect(self.on_save_finished)
+        self.save_worker.error.connect(self.on_save_error)
+
+        self.progress_dialog.canceled.connect(self.save_worker.requestInterruption)
+        self.save_worker.start()
+
+    def on_save_progress(self, current, status_text):
+        if self.progress_dialog:
+            self.progress_dialog.setValue(current)
+            self.progress_dialog.setLabelText(status_text)
+
+    def on_save_finished(self, msg):
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
+        QMessageBox.information(self, "Erfolg", msg)
+        self.reset_pages()
+
+    def on_save_error(self, err_msg):
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
+        QMessageBox.critical(self, "Speicher-Fehler", f"Fehler beim Speichern:\n{err_msg}")
+
+    def reset_pages(self):
+        self.scanned_pages.clear()
+        self.manual_duplex_front_pages.clear()
+        self.preview_pil_image = None
+        self.preview_view.scene.clear()
+        self.thumbnail_list.clear()
+        self.lbl_page_count.setText("Gescannte Seiten: 0")
+
+    def quit_application(self):
+        if self.scanned_pages:
+            reply = QMessageBox.question(
+                self,
+                "Anwendung beenden",
+                f"Es befinden sich noch {len(self.scanned_pages)} ungespeicherte Seite(n) im Speicher.\nMöchtest du wirklich beenden?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            sane.exit()
+        except Exception:
+            pass
+
+        QApplication.quit()
+
+    def closeEvent(self, event):
+        if self.scanned_pages:
+            reply = QMessageBox.question(
+                self,
+                "Anwendung beenden",
+                f"Es befinden sich noch {len(self.scanned_pages)} ungespeicherte Seite(n) im Speicher.\nMöchtest du wirklich beenden?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                try:
+                    sane.exit()
+                except Exception:
+                    pass
+                event.accept()
+            else:
+                event.ignore()
+        else:
+            try:
+                sane.exit()
+            except Exception:
+                pass
+            event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+
+    splash = StartSplashScreen()
+    splash.show()
+
+    main_window = None
+
+    def on_sane_finished(devices):
+        global main_window
+        splash.set_status("Erstelle Benutzeroberfläche...")
+        main_window = ScannerApp(devices=devices)
+        main_window.show()
+        splash.close()
+
+    worker = SaneInitWorker()
+    worker.finished.connect(on_sane_finished)
+    worker.start()
+
+    sys.exit(app.exec())

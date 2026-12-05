@@ -124,8 +124,3 @@ Das Debian-Paket (`vectro`) nutzt ausschließlich offizielle Pakete aus den Debi
   Prüfe im Terminal mit `scanimage -L`, ob der Scanner erkannt wird und der Dienst `avahi-daemon` läuft (`systemctl status avahi-daemon`). Stelle außerdem sicher, dass mDNS/Avahi (UDP Port 5353) sowie HTTP/HTTPS im lokalen Netzwerk nicht durch eine Firewall blockiert werden.
 * **OCR schlägt fehl:**
   Prüfe im Terminal mit `tesseract --list-langs`, ob die Sprachpakete `deu` und `eng` korrekt installiert sind.
-
-## 👤 Autoren & Lizenz
-
-* **Maintainer / Autoren:** Nightworker / Gemini
-* **Lizenz:** Dieses Projekt steht unter der [MIT-Lizenz](LICENSE) (passe diesen Abschnitt bei Bedarf an deine gewählte Lizenz an).
